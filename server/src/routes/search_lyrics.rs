@@ -68,7 +68,7 @@ pub async fn route(
 
     // Generate a cache key based on query parameters
     let cache_key = format!(
-        "search:v5:{}:{}:{}:{}",
+        "search:v6:{}:{}:{}:{}",
         q.as_deref().unwrap_or_default(),
         track_name.as_deref().unwrap_or_default(),
         artist_name.as_deref().unwrap_or_default(),
@@ -412,7 +412,7 @@ mod tests {
         assert!(test
             .state
             .search_cache
-            .get("search:v5:benchmark song:::")
+            .get("search:v6:benchmark song:::")
             .await
             .is_some());
 

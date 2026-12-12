@@ -114,7 +114,7 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 ### `GET /api/get`
 
 - Normalizes input with `utils::process_param`.
-- Single-key cache lookup: `get:v5:{track_name_lower}:{artist_name_lower}:{album_name_lower}:{duration_bucket}`. All requests use the cache (including duration-less requests).
+- Single-key cache lookup: `get:v6:{track_name_lower}:{artist_name_lower}:{album_name_lower}:{duration_bucket}`. All requests use the cache (including duration-less requests).
 - Coalescing via Moka's `try_get_with` on the same cache — concurrent misses for the same key share one database load.
 - On cache miss, queries `track_repository::get_track_by_metadata`.
 - Both hits (`Some`) and misses (`None`) are cached with 24h TTL / 4h idle.
@@ -125,7 +125,7 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 
 - Normalizes query params.
 - Uses `search_cache`.
-- Cache keys are versioned as `search:v5`.
+- Cache keys are versioned as `search:v6`.
 - On a cache miss, the Tantivy query and subsequent `track_repository::get_tracks_by_ids` SQLite join run in the same `spawn_blocking` task. The connection is acquired only after Tantivy returns nonempty ranked ids, and response order preserves the ranking.
 - If the index is unavailable, still catching up, or a Tantivy query fails, the search request fails; there is no FTS5 query fallback.
 - Concurrent misses for the same cache key are coalesced into one database load by Moka.
@@ -213,11 +213,11 @@ Important DB behavior:
 - `idx_lyrics_has_lyricsfile` supports efficient counts and filters over Lyricsfile adoption.
 - `idx_lyrics_has_word_sync` is a partial index over `has_word_sync = TRUE`; it stays small because word-synced rows are the exception.
 
-Current lyrics API responses remain backward-compatible:
+`GET /api/get`, `GET /api/get/:track_id`, and `GET /api/search` share `track_repository::simple_track_from_row`:
 
-- `plainLyrics` and `syncedLyrics` are still returned for legacy rows
-- `lyricsfile` is returned as an additional raw YAML field when present
-- `hasWordSync` reports the current lyrics version's word-level sync flag
+- If either `plain_lyrics` or `synced_lyrics` is non-NULL, both values are returned as stored.
+- For non-instrumental rows with both columns NULL, the reader derives `plainLyrics` and `syncedLyrics` from the current Lyricsfile without writing back. Missing, blank, or malformed YAML leaves both fields null.
+- The raw `lyricsfile` and stored `hasWordSync` flag are preserved. `/api/v2/search` reads only metadata and stored availability flags.
 
 ## Search Index (Tantivy)
 

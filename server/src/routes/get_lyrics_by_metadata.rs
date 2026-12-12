@@ -122,7 +122,7 @@ fn build_cache_key(
 ) -> String {
     let album = album_name_lower.unwrap_or("");
     let bucket = duration.map(|d| d.round() as i64).unwrap_or(0);
-    format!("get:v5:{track_name_lower}:{artist_name_lower}:{album}:{bucket}")
+    format!("get:v6:{track_name_lower}:{artist_name_lower}:{album}:{bucket}")
 }
 
 async fn load_metadata_response(

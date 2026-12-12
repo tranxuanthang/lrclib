@@ -6,6 +6,7 @@ use crate::{
             TrackSearchDoc,
         },
     },
+    lyricsfile::parse_lyricsfile,
     text::prepare_input,
 };
 use anyhow::{ensure, Context, Result};
@@ -21,11 +22,27 @@ fn simple_track_from_row(row: &rusqlite::Row) -> rusqlite::Result<SimpleTrack> {
     let has_word_sync = row
         .get::<_, Option<bool>>("has_word_sync")?
         .unwrap_or(false);
+    let lyricsfile: Option<String> = row.get("lyricsfile")?;
+    let mut plain_lyrics: Option<String> = row.get("plain_lyrics")?;
+    let mut synced_lyrics: Option<String> = row.get("synced_lyrics")?;
+
+    // Only parse Lyricsfile-only rows. Stored text can differ from the YAML
+    // projection, and a missing counterpart may be intentional.
+    if plain_lyrics.is_none() && synced_lyrics.is_none() && !instrumental {
+        if let Some(parsed) = lyricsfile
+            .as_deref()
+            .filter(|content| !content.trim().is_empty())
+            .and_then(|content| parse_lyricsfile(content).ok())
+        {
+            plain_lyrics = parsed.plain_lyrics;
+            synced_lyrics = parsed.synced_lyrics;
+        }
+    }
 
     let last_lyrics = SimpleLyrics {
-        plain_lyrics: row.get("plain_lyrics")?,
-        synced_lyrics: row.get("synced_lyrics")?,
-        lyricsfile: row.get("lyricsfile")?,
+        plain_lyrics,
+        synced_lyrics,
+        lyricsfile,
         instrumental,
         has_word_sync,
     };
@@ -585,7 +602,7 @@ pub fn flag_track_last_lyrics(track_id: i64, content: &str, conn: &mut Connectio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::init_db;
+    use crate::db::{init_db, migrate};
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -603,6 +620,75 @@ mod tests {
             PathBuf::from(format!("{}-shm", path.display())),
         ] {
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    const TIMED_LYRICSFILE: &str = indoc! {"
+        version: '1.0'
+        lines:
+          - text: Timed
+            start_ms: 1000
+        plain: Custom plain
+    "};
+
+    #[test]
+    fn lyricsfile_only_rows_supply_legacy_text_on_all_full_reads() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        let id = add_one("Song", "Artist", "Album", 90.0, &mut conn).unwrap();
+        // Deliberately differ from the YAML: reads must keep the stored word-sync flag.
+        conn.execute(
+            "INSERT INTO lyrics (track_id, lyricsfile, instrumental, has_lyricsfile,
+                                 has_plain_lyrics, has_synced_lyrics, has_word_sync)
+             VALUES (?, ?, FALSE, TRUE, TRUE, TRUE, TRUE)",
+            (id, TIMED_LYRICSFILE),
+        )
+        .unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+
+        let by_id = get_track_by_id(id, &mut conn).unwrap().unwrap();
+        let by_metadata = get_track_by_metadata("song", "artist", None, None, &mut conn)
+            .unwrap()
+            .unwrap();
+        let mut search = get_tracks_by_ids(&[id], &mut conn).unwrap();
+        for track in [by_id, by_metadata, search.pop().unwrap()] {
+            let lyrics = track.last_lyrics.unwrap();
+            assert_eq!(lyrics.plain_lyrics.as_deref(), Some("Custom plain"));
+            assert_eq!(lyrics.synced_lyrics.as_deref(), Some("[00:01.00]Timed"));
+            assert_eq!(lyrics.lyricsfile.as_deref(), Some(TIMED_LYRICSFILE));
+            assert!(lyrics.has_word_sync);
+            assert!(!lyrics.instrumental);
+        }
+    }
+
+    #[test]
+    fn lyricsfile_fallback_preserves_stored_text_and_handles_unusable_files() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        let id = add_one("Song", "Artist", "Album", 90.0, &mut conn).unwrap();
+        let file = Some(TIMED_LYRICSFILE);
+        for (plain, synced, instrumental, yaml) in [
+            (Some("Stored"), Some("[00:02.00]Stored"), false, file),
+            (Some("Stored"), None, false, file),
+            (None, Some("[00:02.00]Stored"), false, file),
+            (Some(""), None, false, file),
+            (None, None, true, file),
+            (None, None, false, Some("not: [valid")),
+            (None, None, false, Some("   ")),
+            (None, None, false, None),
+        ] {
+            conn.execute(
+                "INSERT INTO lyrics (track_id, plain_lyrics, synced_lyrics, instrumental, lyricsfile)
+                 VALUES (?, ?, ?, ?, ?)",
+                (id, plain, synced, instrumental, yaml),
+            )
+            .unwrap();
+            let track = get_track_by_id(id, &mut conn).unwrap().unwrap();
+            let lyrics = track.last_lyrics.unwrap();
+            assert_eq!(lyrics.plain_lyrics.as_deref(), plain);
+            assert_eq!(lyrics.synced_lyrics.as_deref(), synced);
+            assert_eq!(lyrics.instrumental, instrumental);
+            assert_eq!(lyrics.lyricsfile.as_deref(), yaml);
         }
     }
 
