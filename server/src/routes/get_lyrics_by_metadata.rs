@@ -1,5 +1,5 @@
 use crate::{
-    entities::track::SimpleTrack,
+    entities::{lyrics::LyricsEdition, track::SimpleTrack},
     errors::ApiError,
     errors::OverloadedError,
     metrics::MonitoredRoute,
@@ -26,6 +26,8 @@ pub struct QueryParams {
     album_name: Option<String>,
     #[validate(range(min = 1.0, max = 3600.0, message = "must be between 1 and 3600"))]
     duration: Option<f64>,
+    #[serde(default)]
+    edition: LyricsEdition,
 }
 
 #[derive(Serialize, Clone)]
@@ -65,6 +67,7 @@ pub async fn route(
             &artist_name_lower,
             album_name_lower.as_deref(),
             params.duration,
+            params.edition,
         );
 
         match state.get_metadata_cache.get(&cache_key).await {
@@ -99,7 +102,9 @@ pub async fn route(
             .await
             .map_err(|error| {
                 if error.downcast_ref::<OverloadedError>().is_some() {
-                    state.http_metrics.record_overload(MonitoredRoute::GetMetadata);
+                    state
+                        .http_metrics
+                        .record_overload(MonitoredRoute::GetMetadata);
                     ApiError::OverloadedError
                 } else {
                     ApiError::UnknownError(anyhow::anyhow!(error.to_string()))
@@ -119,10 +124,12 @@ fn build_cache_key(
     artist_name_lower: &str,
     album_name_lower: Option<&str>,
     duration: Option<f64>,
+    edition: LyricsEdition,
 ) -> String {
+    let edition = edition.as_str().unwrap_or("default");
     let album = album_name_lower.unwrap_or("");
     let bucket = duration.map(|d| d.round() as i64).unwrap_or(0);
-    format!("get:v6:{track_name_lower}:{artist_name_lower}:{album}:{bucket}")
+    format!("get:v7:{edition}:{track_name_lower}:{artist_name_lower}:{album}:{bucket}")
 }
 
 async fn load_metadata_response(
@@ -142,21 +149,16 @@ async fn load_metadata_response(
     let permit = state.acquire_load_permit().await?;
     let track = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        state_clone
-            .http_metrics
-            .record_blocking_wait_latency(
-                MonitoredRoute::GetMetadata,
-                blocking_started_at.elapsed(),
-            );
+        state_clone.http_metrics.record_blocking_wait_latency(
+            MonitoredRoute::GetMetadata,
+            blocking_started_at.elapsed(),
+        );
 
         let db_pool_started_at = Instant::now();
         let mut conn = state_clone.pool.get()?;
         state_clone
             .http_metrics
-            .record_db_pool_wait_latency(
-                MonitoredRoute::GetMetadata,
-                db_pool_started_at.elapsed(),
-            );
+            .record_db_pool_wait_latency(MonitoredRoute::GetMetadata, db_pool_started_at.elapsed());
 
         let sql_started_at = Instant::now();
         let track = get_track_by_metadata(
@@ -164,6 +166,7 @@ async fn load_metadata_response(
             &artist_name,
             album_name.as_deref(),
             duration,
+            params.edition,
             &mut conn,
         );
         state_clone
@@ -189,17 +192,16 @@ fn create_response(track: SimpleTrack) -> TrackResponse {
         duration,
         last_lyrics,
     } = track;
-    let (instrumental, has_word_sync, plain_lyrics, synced_lyrics, lyricsfile) =
-        match last_lyrics {
-            Some(lyrics) => (
-                lyrics.instrumental,
-                lyrics.has_word_sync,
-                lyrics.plain_lyrics,
-                lyrics.synced_lyrics,
-                lyrics.lyricsfile,
-            ),
-            None => (false, false, None, None, None),
-        };
+    let (instrumental, has_word_sync, plain_lyrics, synced_lyrics, lyricsfile) = match last_lyrics {
+        Some(lyrics) => (
+            lyrics.instrumental,
+            lyrics.has_word_sync,
+            lyrics.plain_lyrics,
+            lyrics.synced_lyrics,
+            lyrics.lyricsfile,
+        ),
+        None => (false, false, None, None, None),
+    };
 
     TrackResponse {
         id,
@@ -300,6 +302,7 @@ mod tests {
                 barrier.wait().await;
                 route(
                     Query(QueryParams {
+                        edition: LyricsEdition::Default,
                         track_name: "Single Flight Metadata".to_owned(),
                         artist_name: "Test Artist".to_owned(),
                         album_name: Some("Test Album".to_owned()),
@@ -334,6 +337,7 @@ mod tests {
 
         let response = route(
             Query(QueryParams {
+                edition: LyricsEdition::Default,
                 track_name: "?".to_owned(),
                 artist_name: "Outkast".to_owned(),
                 album_name: Some("Stankonia".to_owned()),
@@ -365,6 +369,7 @@ mod tests {
                 barrier.wait().await;
                 route(
                     Query(QueryParams {
+                        edition: LyricsEdition::Default,
                         track_name: "Missing Metadata".to_owned(),
                         artist_name: "Missing Artist".to_owned(),
                         album_name: Some("Missing Album".to_owned()),
@@ -391,6 +396,7 @@ mod tests {
         let (state, path) = test_state();
 
         let params = QueryParams {
+            edition: LyricsEdition::Default,
             track_name: "Nonexistent Track".to_owned(),
             artist_name: "Nonexistent Artist".to_owned(),
             album_name: Some("Nonexistent Album".to_owned()),
@@ -424,6 +430,7 @@ mod tests {
         };
 
         let params = QueryParams {
+            edition: LyricsEdition::Default,
             track_name: "Cached Track".to_owned(),
             artist_name: "Cached Artist".to_owned(),
             album_name: Some("Cached Album".to_owned()),
@@ -450,16 +457,16 @@ mod tests {
 
         let (state, path) = test_state();
 
-        let held: Vec<_> = std::iter::repeat_with(|| {
-            state.load_permits.clone().try_acquire_owned().ok()
-        })
-        .take_while(Option::is_some)
-        .flatten()
-        .collect();
+        let held: Vec<_> =
+            std::iter::repeat_with(|| state.load_permits.clone().try_acquire_owned().ok())
+                .take_while(Option::is_some)
+                .flatten()
+                .collect();
         assert!(!held.is_empty(), "must have held at least one permit");
 
         let error = match route(
             Query(QueryParams {
+                edition: LyricsEdition::Default,
                 track_name: "Overloaded Get".to_owned(),
                 artist_name: "Artist".to_owned(),
                 album_name: Some("Album".to_owned()),
@@ -474,7 +481,10 @@ mod tests {
         };
 
         let response = error.into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(
             response
                 .headers()

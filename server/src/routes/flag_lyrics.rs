@@ -1,5 +1,7 @@
-use crate::utils::is_valid_publish_token;
-use crate::{errors::ApiError, repositories::track_repository, AppState};
+use crate::{
+    entities::lyrics::LyricsEdition, errors::ApiError, repositories::track_repository,
+    utils::is_valid_publish_token, AppState,
+};
 use anyhow::Result;
 use axum::{
     extract::State,
@@ -14,6 +16,8 @@ use std::sync::Arc;
 #[serde(rename_all = "camelCase")]
 pub struct FlagLyricsRequest {
     track_id: i64,
+    #[serde(default)]
+    edition: LyricsEdition,
     content: Option<String>,
 }
 
@@ -29,10 +33,16 @@ pub async fn route(
                 is_valid_publish_token(publish_token.to_str()?, &state.challenge_cache).await;
 
             if is_valid {
-                let content = payload.content.unwrap_or("".to_string());
-                let track_id = payload.track_id;
                 let mut conn = state.pool.get()?;
-                track_repository::flag_track_last_lyrics(track_id, &content, &mut conn)?;
+                let flagged = track_repository::flag_track_last_lyrics(
+                    payload.track_id,
+                    payload.edition,
+                    payload.content.as_deref().unwrap_or_default(),
+                    &mut conn,
+                )?;
+                if !flagged {
+                    return Err(ApiError::TrackNotFoundError);
+                }
 
                 Ok(StatusCode::CREATED)
             } else {

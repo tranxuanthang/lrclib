@@ -111,14 +111,22 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 
 ## Main Request Paths
 
+### Lyrics editions
+
+`GET /api/get` and `GET /api/get/:track_id` accept an optional `edition=clean` or `edition=explicit`. `POST /api/publish` and `POST /api/flag` accept the same values in the JSON field `edition`. Omit the field or parameter for the default lyrics. Unknown values fail request deserialization (400 on lookup, 422 on publish or flag).
+
+Both lookup routes return the existing response shape with all lyrics fields from one revision. A missing requested edition returns 404. An edition-only track is absent from default lookups and both search responses until a default is published. The track stays in the metadata index so its first default can become visible without reindexing. Lookup by ID reads SQLite directly.
+
+Both search routes filter out edition-only tracks in SQLite after Tantivy ranks the top 20 matches. They do not fetch replacements, so they can return fewer than 20 results even when more default tracks match.
+
 ### `GET /api/get`
 
 - Normalizes input with `utils::process_param`.
-- Single-key cache lookup: `get:v6:{track_name_lower}:{artist_name_lower}:{album_name_lower}:{duration_bucket}`. All requests use the cache (including duration-less requests).
+- Single-key cache lookup: `get:v7:{edition}:{track_name_lower}:{artist_name_lower}:{album_name_lower}:{duration_bucket}`. All requests use the cache (including duration-less requests).
 - Coalescing via Moka's `try_get_with` on the same cache — concurrent misses for the same key share one database load.
 - On cache miss, queries `track_repository::get_track_by_metadata`.
 - Both hits (`Some`) and misses (`None`) are cached with 24h TTL / 4h idle.
-- Returns the track joined with `tracks.last_lyrics_id`.
+- The cache key separates default, clean and explicit hits and misses.
 - No manual invalidation on publish; eventual consistency via TTL expiry.
 
 ### `GET /api/search`
@@ -152,7 +160,7 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 - Requires `X-Publish-Token`.
 - Token format is `prefix:nonce` and is verified against the cached challenge by SHA-256 threshold comparison.
 - In one DB transaction, find or insert the track, then insert a new lyrics row.
-- DB trigger updates `tracks.last_lyrics_id`.
+- The track lookup is independent of edition. The insert advances only the requested edition’s current revision.
 - If `lyricsfile` is supplied, it is stored as raw YAML, legacy `plainLyrics` / `syncedLyrics` inputs are ignored, and stored legacy columns are derived best-effort from the Lyricsfile payload.
 - If only legacy lyrics are supplied, the shared converter generates Lyricsfile YAML before the transaction. It preserves plain text, converts LRC timestamps to millisecond `lines`, sorts lines, infers each `end_ms` from the next line, and retains the request duration at millisecond precision.
 - If only synced lyrics are supplied, plain lyrics are derived while preserving stanza separators and untimed text.
@@ -165,7 +173,8 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 ### `POST /api/flag`
 
 - Reuses the same publish-token validation.
-- Inserts into `flags` for the track's current `last_lyrics_id`.
+- A single `INSERT ... SELECT` flags the current revision for `trackId` and the requested edition. It uses `tracks.last_lyrics_id` when `edition` is omitted and `lyrics_editions.last_lyrics_id` for `clean` or `explicit`.
+- Returns 201 on insertion. If the track or the requested revision is missing, including a null default, it returns 404 without inserting a flag or falling back to another edition.
 
 ## Maintenance CLI
 
@@ -196,15 +205,17 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 
 Core schema is in `core/migrations/`.
 
-- `tracks`: canonical track metadata plus normalized `*_lower` columns and `last_lyrics_id`.
-- `lyrics`: lyrics versions linked to a track; latest version is selected through `tracks.last_lyrics_id`. It also stores raw `lyricsfile` YAML plus `has_lyricsfile` for efficient presence/count queries. The column remains nullable for historical rows, but current repository writes require it. `has_word_sync` marks versions whose stored Lyricsfile contains at least one non-empty `lines[].words` array; it is `NOT NULL DEFAULT FALSE` and maintained by the write paths and the word-sync backfill.
+- `tracks`: canonical track metadata plus normalized `*_lower` columns and `last_lyrics_id` for default lyrics.
+- `lyrics_editions` stores the latest lyrics ID per `(track_id, edition)` for clean and explicit lyrics.
+- `default_tracks` excludes tracks with editions but no default. Legacy metadata rows without any lyrics remain visible.
+- `lyrics` retains each revision with its track ID and nullable `edition`. It also stores raw `lyricsfile` YAML plus `has_lyricsfile` for efficient presence/count queries. The column remains nullable for historical rows, but current repository writes require it. `has_word_sync` marks versions whose stored Lyricsfile contains at least one non-empty `lines[].words` array; it is `NOT NULL DEFAULT FALSE` and maintained by the write paths and the word-sync backfill.
 - `flags`: reports against a lyrics row.
 - `missing_tracks`: table created by migration 04; no code writes to it anymore.
 - `tracks_fts`: retained FTS5 virtual table over normalized track fields; it is not queried by `/api/search`.
 
 Important DB behavior:
 
-- `tracks.last_lyrics_id` is maintained by an `AFTER INSERT ON lyrics` trigger.
+- Migration 09 adds a nullable column without scanning historical lyrics. Existing rows have a NULL edition. Insert triggers update `tracks.last_lyrics_id` for NULL or upsert the corresponding `lyrics_editions` row for a named edition.
 - FTS rows are maintained by insert/update/delete triggers on `tracks`.
 - track uniqueness is enforced on normalized `(name_lower, artist_name_lower, album_name_lower, duration)`. Punctuation-only values keep their trimmed, lowercased literal text instead of normalizing to an empty string.
 - the uniqueness constraint's autoindex covers full metadata lookups; `idx_tracks_metadata_no_album` separately supports metadata lookups that omit the album but include duration.
@@ -241,7 +252,7 @@ Track matching is intentionally fuzzy but narrow:
 - punctuation is mostly removed/collapsed, but punctuation-only values keep their trimmed, lowercased literal text and use a synthetic search token
 - comparisons are lowercase
 - metadata duration matching uses about +/-2 seconds
-- `/api/get` prefers tracks whose current lyrics include synced lyrics
+- `/api/get` selects the lowest matching track ID among tracks available for the requested edition
 
 If you change matching behavior, review both:
 

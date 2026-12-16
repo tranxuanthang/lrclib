@@ -1,6 +1,6 @@
 use crate::{
     entities::{
-        lyrics::SimpleLyrics,
+        lyrics::{LyricsEdition, SimpleLyrics},
         track::{
             SimpleTrack, SimpleTrackSummary, TrackNormalizationCandidate, TrackNormalizationUpdate,
             TrackSearchDoc,
@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use chrono::prelude::*;
 use indoc::indoc;
-use rusqlite::params_from_iter;
+use rusqlite::{params_from_iter, types::Value};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
 
@@ -57,29 +57,37 @@ fn simple_track_from_row(row: &rusqlite::Row) -> rusqlite::Result<SimpleTrack> {
     })
 }
 
-pub fn get_track_by_id(track_id: i64, conn: &mut Connection) -> Result<Option<SimpleTrack>> {
-    let query = indoc! {"
-    SELECT
-      tracks.id,
-      tracks.name,
-      tracks.album_name,
-      tracks.artist_name,
-      tracks.duration,
-      tracks.last_lyrics_id,
-      lyrics.instrumental,
-      lyrics.plain_lyrics,
-      lyrics.synced_lyrics,
-      lyrics.lyricsfile,
-      lyrics.has_word_sync
-    FROM
-      tracks
-      LEFT JOIN lyrics ON tracks.last_lyrics_id = lyrics.id
-    WHERE
-      tracks.id = ?
-  "};
-    let mut statement = conn.prepare_cached(query)?;
+fn select_track(edition: LyricsEdition) -> (String, Vec<Value>) {
+    let mut params = Vec::new();
+    let source = match edition.as_str() {
+        None => "default_tracks AS tracks LEFT JOIN lyrics ON tracks.last_lyrics_id = lyrics.id",
+        Some(name) => {
+            params.push(name.to_owned().into());
+            "tracks
+             JOIN lyrics_editions AS e ON e.track_id = tracks.id AND e.edition = ?
+             JOIN lyrics ON e.last_lyrics_id = lyrics.id"
+        }
+    };
+    let query = format!(
+        "SELECT
+           tracks.id, tracks.name, tracks.artist_name, tracks.album_name, tracks.duration,
+           lyrics.instrumental, lyrics.plain_lyrics, lyrics.synced_lyrics,
+           lyrics.lyricsfile, lyrics.has_word_sync
+         FROM {source}"
+    );
+    (query, params)
+}
+
+pub fn get_track_by_id(
+    track_id: i64,
+    edition: LyricsEdition,
+    conn: &mut Connection,
+) -> Result<Option<SimpleTrack>> {
+    let (select, mut params) = select_track(edition);
+    params.push(track_id.into());
+    let mut statement = conn.prepare_cached(&format!("{select} WHERE tracks.id = ?"))?;
     let row = statement
-        .query_row([track_id], simple_track_from_row)
+        .query_row(params_from_iter(params), simple_track_from_row)
         .optional()?;
     Ok(row)
 }
@@ -169,69 +177,33 @@ pub fn get_track_by_metadata(
     artist_name_lower: &str,
     album_name_lower: Option<&str>,
     duration: Option<f64>,
+    edition: LyricsEdition,
     conn: &mut Connection,
 ) -> Result<Option<SimpleTrack>> {
-    // Start building the SQL query
-    let select_query = indoc! {"
-    SELECT
-      tracks.id,
-      tracks.name,
-      tracks.artist_name,
-      tracks.album_name,
-      tracks.duration,
-      tracks.last_lyrics_id,
-      lyrics.instrumental,
-      lyrics.plain_lyrics,
-      lyrics.synced_lyrics,
-      lyrics.lyricsfile,
-      lyrics.has_word_sync
-    FROM
-      tracks
-      LEFT JOIN lyrics ON tracks.last_lyrics_id = lyrics.id
-  "};
+    let (select, mut params) = select_track(edition);
+    let mut where_clauses = vec!["tracks.name_lower = ?", "tracks.artist_name_lower = ?"];
+    params.push(track_name_lower.to_owned().into());
+    params.push(artist_name_lower.to_owned().into());
 
-    // Initialize where clauses and parameters
-    let mut where_clauses = vec![
-        "tracks.name_lower = ?".to_string(),
-        "tracks.artist_name_lower = ?".to_string(),
-    ];
-    let mut params: Vec<rusqlite::types::Value> = vec![
-        track_name_lower.to_string().into(),
-        artist_name_lower.to_string().into(),
-    ];
-
-    // Conditionally add duration constraints
     if let Some(dur) = duration {
-        where_clauses.push("tracks.duration >= ?".to_string());
-        where_clauses.push("tracks.duration <= ?".to_string());
+        where_clauses.push("tracks.duration >= ?");
+        where_clauses.push("tracks.duration <= ?");
         params.push((dur - 2.0).into());
         params.push((dur + 2.0).into());
     }
 
-    // Conditionally add album_name to the query
     if let Some(album_name_lower) = album_name_lower {
-        where_clauses.push("tracks.album_name_lower = ?".to_string());
+        where_clauses.push("tracks.album_name_lower = ?");
         params.push(album_name_lower.to_string().into());
     }
 
-    // Combine all parts of the query
-    // Prefer tracks with synced lyrics
-    let order_by = "tracks.id";
-
     let query = format!(
-        "{select} WHERE {where_clause} ORDER BY {order_by} LIMIT 1",
-        select = select_query,
-        where_clause = where_clauses.join(" AND "),
-        order_by = order_by
+        "{select} WHERE {} ORDER BY tracks.id LIMIT 1",
+        where_clauses.join(" AND ")
     );
-
-    // Prepare and execute the statement
     let mut statement = conn.prepare_cached(&query)?;
     let row = statement
-        .query_row(
-            params_from_iter(params.iter().map(|v| v as &dyn rusqlite::ToSql)),
-            simple_track_from_row,
-        )
+        .query_row(params_from_iter(params), simple_track_from_row)
         .optional()?;
 
     Ok(row)
@@ -249,24 +221,8 @@ pub fn get_tracks_by_ids(track_ids: &[i64], conn: &mut Connection) -> Result<Vec
     }
 
     let placeholders = vec!["?"; track_ids.len()].join(", ");
-    let query = format!(
-        "SELECT
-      tracks.id,
-      tracks.name,
-      tracks.artist_name,
-      tracks.album_name,
-      tracks.duration,
-      lyrics.instrumental,
-      lyrics.plain_lyrics,
-      lyrics.synced_lyrics,
-      lyrics.lyricsfile,
-      lyrics.has_word_sync
-    FROM
-      tracks
-      LEFT JOIN lyrics ON tracks.last_lyrics_id = lyrics.id
-    WHERE
-      tracks.id IN ({placeholders})"
-    );
+    let (select, _) = select_track(LyricsEdition::Default);
+    let query = format!("{select} WHERE tracks.id IN ({placeholders})");
 
     let mut statement = conn.prepare_cached(&query)?;
     let rows = statement.query_map(params_from_iter(track_ids.iter()), simple_track_from_row)?;
@@ -307,7 +263,7 @@ pub fn get_track_summaries_by_ids(
       lyrics.has_synced_lyrics,
       lyrics.has_lyricsfile
     FROM
-      tracks
+      default_tracks AS tracks
       LEFT JOIN lyrics ON tracks.last_lyrics_id = lyrics.id
     WHERE
       tracks.id IN ({placeholders})"
@@ -587,16 +543,22 @@ pub fn add_one_tx(
     Ok(row_id)
 }
 
-pub fn flag_track_last_lyrics(track_id: i64, content: &str, conn: &mut Connection) -> Result<()> {
-    let now = Utc::now();
-
+pub fn flag_track_last_lyrics(
+    track_id: i64,
+    edition: LyricsEdition,
+    content: &str,
+    conn: &mut Connection,
+) -> Result<bool> {
     let query = indoc! {"
     INSERT INTO flags (lyrics_id, content, created_at)
-    SELECT last_lyrics_id, ?, ? FROM tracks WHERE id = ?
+    SELECT l.id, ?1, ?2
+    FROM tracks AS t
+    LEFT JOIN lyrics_editions AS e ON e.track_id = t.id AND e.edition = ?4
+    JOIN lyrics AS l ON l.id = CASE WHEN ?4 IS NULL THEN t.last_lyrics_id ELSE e.last_lyrics_id END
+    WHERE t.id = ?3 AND l.track_id = t.id AND l.edition IS ?4
   "};
     let mut statement = conn.prepare_cached(query)?;
-    statement.execute((content, now, track_id))?;
-    Ok(())
+    Ok(statement.execute((content, Utc::now(), track_id, edition.as_str()))? == 1)
 }
 
 #[cfg(test)]
@@ -646,10 +608,19 @@ mod tests {
         .unwrap();
         conn.pragma_update(None, "query_only", true).unwrap();
 
-        let by_id = get_track_by_id(id, &mut conn).unwrap().unwrap();
-        let by_metadata = get_track_by_metadata("song", "artist", None, None, &mut conn)
+        let by_id = get_track_by_id(id, LyricsEdition::Default, &mut conn)
             .unwrap()
             .unwrap();
+        let by_metadata = get_track_by_metadata(
+            "song",
+            "artist",
+            None,
+            None,
+            LyricsEdition::Default,
+            &mut conn,
+        )
+        .unwrap()
+        .unwrap();
         let mut search = get_tracks_by_ids(&[id], &mut conn).unwrap();
         for track in [by_id, by_metadata, search.pop().unwrap()] {
             let lyrics = track.last_lyrics.unwrap();
@@ -683,7 +654,9 @@ mod tests {
                 (id, plain, synced, instrumental, yaml),
             )
             .unwrap();
-            let track = get_track_by_id(id, &mut conn).unwrap().unwrap();
+            let track = get_track_by_id(id, LyricsEdition::Default, &mut conn)
+                .unwrap()
+                .unwrap();
             let lyrics = track.last_lyrics.unwrap();
             assert_eq!(lyrics.plain_lyrics.as_deref(), plain);
             assert_eq!(lyrics.synced_lyrics.as_deref(), synced);
@@ -789,9 +762,16 @@ mod tests {
         let mut conn = pool.get().unwrap();
         let track_id = add_one("?", "Outkast", "Stankonia", 89.0, &mut conn).unwrap();
 
-        let track = get_track_by_metadata("?", "outkast", Some("stankonia"), None, &mut conn)
-            .unwrap()
-            .expect("punctuation-only track should be found");
+        let track = get_track_by_metadata(
+            "?",
+            "outkast",
+            Some("stankonia"),
+            None,
+            LyricsEdition::Default,
+            &mut conn,
+        )
+        .unwrap()
+        .expect("punctuation-only track should be found");
 
         assert_eq!(track.id, track_id);
 
