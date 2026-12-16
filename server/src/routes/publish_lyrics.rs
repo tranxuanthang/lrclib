@@ -1,4 +1,5 @@
 use crate::{
+    entities::lyrics::LyricsEdition,
     errors::ApiError,
     lyricsfile::{
         prepare_legacy_lyrics, prepare_stored_lyricsfile, LyricsfileTrackMetadata, PreparedLyrics,
@@ -25,6 +26,8 @@ pub struct PublishRequest {
     artist_name: String,
     album_name: String,
     duration: f64,
+    #[serde(default)]
+    edition: LyricsEdition,
     plain_lyrics: Option<String>,
     synced_lyrics: Option<String>,
     lyricsfile: Option<String>,
@@ -78,7 +81,7 @@ fn publish_lyrics(payload: &PublishRequest, conn: &mut Connection) -> Result<i64
         )?,
     };
 
-    lyrics_repository::add_one_tx(
+    lyrics_repository::add_one_with_edition(
         &prepared.plain_lyrics,
         &prepared.synced_lyrics,
         &prepared.lyricsfile,
@@ -86,7 +89,8 @@ fn publish_lyrics(payload: &PublishRequest, conn: &mut Connection) -> Result<i64
         prepared.instrumental,
         prepared.has_word_sync,
         &Some("lrclib".to_owned()),
-        &mut tx,
+        payload.edition,
+        &tx,
     )?;
 
     tx.commit()?;
@@ -146,6 +150,7 @@ mod tests {
             artist_name: "Test Artist".to_owned(),
             album_name: "Test Album".to_owned(),
             duration: 95.492,
+            edition: LyricsEdition::Default,
             plain_lyrics: None,
             synced_lyrics: None,
             lyricsfile: None,

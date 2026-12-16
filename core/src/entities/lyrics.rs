@@ -1,4 +1,36 @@
 use chrono::prelude::*;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(try_from = "String")]
+pub enum LyricsEdition {
+    #[default]
+    Default,
+    Clean,
+    Explicit,
+}
+
+impl TryFrom<String> for LyricsEdition {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "clean" => Ok(Self::Clean),
+            "explicit" => Ok(Self::Explicit),
+            _ => Err("edition must be clean or explicit"),
+        }
+    }
+}
+
+impl LyricsEdition {
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Clean => Some("clean"),
+            Self::Explicit => Some("explicit"),
+        }
+    }
+}
 
 pub struct Lyrics {
     pub id: i64,

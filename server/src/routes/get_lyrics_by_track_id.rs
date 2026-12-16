@@ -1,13 +1,21 @@
 use crate::{
-    entities::track::SimpleTrack, errors::ApiError,
-    repositories::track_repository::get_track_by_id, AppState,
+    entities::{lyrics::LyricsEdition, track::SimpleTrack},
+    errors::ApiError,
+    repositories::track_repository::get_track_by_id,
+    AppState,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+#[derive(Default, Deserialize)]
+pub struct QueryParams {
+    #[serde(default)]
+    edition: LyricsEdition,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +35,7 @@ pub struct TrackResponse {
 
 pub async fn route(
     Path(track_id): Path<i64>,
+    Query(params): Query<QueryParams>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TrackResponse>, ApiError> {
     let permit = state
@@ -38,7 +47,7 @@ pub async fn route(
     let maybe_track = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut conn = state_clone.pool.get()?;
-        get_track_by_id(track_id, &mut conn)
+        get_track_by_id(track_id, params.edition, &mut conn)
     })
     .await??;
 
@@ -57,17 +66,16 @@ fn create_response(track: SimpleTrack) -> TrackResponse {
         duration,
         last_lyrics,
     } = track;
-    let (instrumental, has_word_sync, plain_lyrics, synced_lyrics, lyricsfile) =
-        match last_lyrics {
-            Some(lyrics) => (
-                lyrics.instrumental,
-                lyrics.has_word_sync,
-                lyrics.plain_lyrics,
-                lyrics.synced_lyrics,
-                lyrics.lyricsfile,
-            ),
-            None => (false, false, None, None, None),
-        };
+    let (instrumental, has_word_sync, plain_lyrics, synced_lyrics, lyricsfile) = match last_lyrics {
+        Some(lyrics) => (
+            lyrics.instrumental,
+            lyrics.has_word_sync,
+            lyrics.plain_lyrics,
+            lyrics.synced_lyrics,
+            lyrics.lyricsfile,
+        ),
+        None => (false, false, None, None, None),
+    };
 
     TrackResponse {
         id,
@@ -127,9 +135,13 @@ mod tests {
             .unwrap()
         };
 
-        let response = route(Path(track_id), State(Arc::clone(&state)))
-            .await
-            .unwrap_or_else(|_| panic!("track id lookup failed"));
+        let response = route(
+            Path(track_id),
+            Query(QueryParams::default()),
+            State(Arc::clone(&state)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("track id lookup failed"));
         assert_eq!(response.0.id, track_id);
         assert_eq!(response.0.track_name.as_deref(), Some("Track Id Lookup"));
 
@@ -141,7 +153,13 @@ mod tests {
     async fn missing_track_returns_not_found() {
         let (state, path) = test_state();
 
-        let error = match route(Path(42), State(Arc::clone(&state))).await {
+        let error = match route(
+            Path(42),
+            Query(QueryParams::default()),
+            State(Arc::clone(&state)),
+        )
+        .await
+        {
             Ok(_) => panic!("missing track should not be returned"),
             Err(error) => error,
         };
@@ -162,7 +180,13 @@ mod tests {
                 .collect();
         assert!(!held.is_empty(), "must have held at least one permit");
 
-        let error = match route(Path(1), State(Arc::clone(&state))).await {
+        let error = match route(
+            Path(1),
+            Query(QueryParams::default()),
+            State(Arc::clone(&state)),
+        )
+        .await
+        {
             Ok(_) => panic!("get by track id should be rejected when permits are exhausted"),
             Err(e) => e,
         };

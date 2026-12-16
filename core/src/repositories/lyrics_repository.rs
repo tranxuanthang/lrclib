@@ -1,10 +1,10 @@
 use crate::entities::lyrics::{
-    LyricsfileBackfillCandidate, LyricsfileBackfillUpdate, WordSyncBackfillCandidate,
+    LyricsEdition, LyricsfileBackfillCandidate, LyricsfileBackfillUpdate, WordSyncBackfillCandidate,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::prelude::*;
 use indoc::indoc;
-use rusqlite::{Connection, Transaction};
+use rusqlite::Connection;
 
 pub fn add_one(
     plain_lyrics: &Option<String>,
@@ -16,50 +16,20 @@ pub fn add_one(
     source: &Option<String>,
     conn: &mut Connection,
 ) -> Result<i64> {
-    ensure!(
-        !lyricsfile.trim().is_empty(),
-        "lyricsfile must not be empty"
-    );
-    let plain_lyrics = plain_lyrics.as_ref().filter(|s| !s.trim().is_empty());
-    let synced_lyrics = synced_lyrics.as_ref().filter(|s| !s.trim().is_empty());
-
-    let now = Utc::now();
-    let query = indoc! {"
-    INSERT INTO lyrics (
-      plain_lyrics,
-      synced_lyrics,
-      lyricsfile,
-      has_plain_lyrics,
-      has_synced_lyrics,
-      has_lyricsfile,
-      has_word_sync,
-      instrumental,
-      track_id,
-      source,
-      created_at,
-      updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  "};
-    let mut statement = conn.prepare(query)?;
-    let row_id = statement.insert((
+    add_one_with_edition(
         plain_lyrics,
         synced_lyrics,
         lyricsfile,
-        plain_lyrics.is_some(),
-        synced_lyrics.is_some(),
-        true,
-        has_word_sync,
-        instrumental,
         track_id,
+        instrumental,
+        has_word_sync,
         source,
-        now,
-        now,
-    ))?;
-    Ok(row_id)
+        LyricsEdition::Default,
+        conn,
+    )
 }
 
-pub fn add_one_tx(
+pub fn add_one_with_edition(
     plain_lyrics: &Option<String>,
     synced_lyrics: &Option<String>,
     lyricsfile: &str,
@@ -67,7 +37,8 @@ pub fn add_one_tx(
     instrumental: bool,
     has_word_sync: bool,
     source: &Option<String>,
-    conn: &mut Transaction,
+    edition: LyricsEdition,
+    conn: &Connection,
 ) -> Result<i64> {
     ensure!(
         !lyricsfile.trim().is_empty(),
@@ -89,10 +60,11 @@ pub fn add_one_tx(
       instrumental,
       track_id,
       source,
+      edition,
       created_at,
       updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   "};
     let mut statement = conn.prepare(query)?;
     let row_id = statement.insert((
@@ -106,6 +78,7 @@ pub fn add_one_tx(
         instrumental,
         track_id,
         source,
+        edition.as_str(),
         now,
         now,
     ))?;
