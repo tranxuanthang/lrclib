@@ -113,9 +113,11 @@ Routes are mounted under `/api` in `server/src/router.rs`.
 
 ### Lyrics editions
 
-`GET /api/get` and `GET /api/get/:track_id` accept an optional `edition=clean` or `edition=explicit`. The matching JSON field on `POST /api/publish` is `edition`. Omit the field or parameter for the default lyrics. Unknown values fail request deserialization (400 on lookup, 422 on publish).
+`GET /api/get` and `GET /api/get/:track_id` accept an optional `edition=clean` or `edition=explicit`. `POST /api/publish` and `POST /api/flag` accept the same values in the JSON field `edition`. Omit the field or parameter for the default lyrics. Unknown values fail request deserialization (400 on lookup, 422 on publish or flag).
 
 Both lookup routes return the existing response shape with all lyrics fields from one revision. A missing requested edition returns 404. An edition-only track is absent from default lookups and both search responses until a default is published. The track stays in the metadata index so its first default can become visible without reindexing. Lookup by ID reads SQLite directly.
+
+Both search routes filter out edition-only tracks in SQLite after Tantivy ranks the top 20 matches. They do not fetch replacements, so they can return fewer than 20 results even when more default tracks match.
 
 ### `GET /api/get`
 
@@ -171,7 +173,8 @@ Both lookup routes return the existing response shape with all lyrics fields fro
 ### `POST /api/flag`
 
 - Reuses the same publish-token validation.
-- Inserts into `flags` for the track's current `last_lyrics_id`.
+- A single `INSERT ... SELECT` flags the current revision for `trackId` and the requested edition. It uses `tracks.last_lyrics_id` when `edition` is omitted and `lyrics_editions.last_lyrics_id` for `clean` or `explicit`.
+- Returns 201 on insertion. If the track or the requested revision is missing, including a null default, it returns 404 without inserting a flag or falling back to another edition.
 
 ## Maintenance CLI
 

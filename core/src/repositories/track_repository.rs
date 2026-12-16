@@ -543,16 +543,22 @@ pub fn add_one_tx(
     Ok(row_id)
 }
 
-pub fn flag_track_last_lyrics(track_id: i64, content: &str, conn: &mut Connection) -> Result<()> {
-    let now = Utc::now();
-
+pub fn flag_track_last_lyrics(
+    track_id: i64,
+    edition: LyricsEdition,
+    content: &str,
+    conn: &mut Connection,
+) -> Result<bool> {
     let query = indoc! {"
     INSERT INTO flags (lyrics_id, content, created_at)
-    SELECT last_lyrics_id, ?, ? FROM tracks WHERE id = ?
+    SELECT l.id, ?1, ?2
+    FROM tracks AS t
+    LEFT JOIN lyrics_editions AS e ON e.track_id = t.id AND e.edition = ?4
+    JOIN lyrics AS l ON l.id = CASE WHEN ?4 IS NULL THEN t.last_lyrics_id ELSE e.last_lyrics_id END
+    WHERE t.id = ?3 AND l.track_id = t.id AND l.edition IS ?4
   "};
     let mut statement = conn.prepare_cached(query)?;
-    statement.execute((content, now, track_id))?;
-    Ok(())
+    Ok(statement.execute((content, Utc::now(), track_id, edition.as_str()))? == 1)
 }
 
 #[cfg(test)]
