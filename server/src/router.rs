@@ -106,6 +106,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
                     header::CONTENT_TYPE,
                     "X-User-Agent".parse().unwrap(),
                     "Lrclib-Client".parse().unwrap(),
+                    "X-Publish-Token".parse().unwrap(),
                 ])
                 .expose_headers([header::RETRY_AFTER]),
         )
